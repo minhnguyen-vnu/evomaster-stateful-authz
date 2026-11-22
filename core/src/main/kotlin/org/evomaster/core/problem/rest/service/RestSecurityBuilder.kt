@@ -83,8 +83,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         private const val MAX_ENUM_VALUES = 12
 
-        private val TOKEN_PART = Regex("[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
-
         private fun loadModel(): Map<String, Map<String, Double>> {
             val stream = RestSecurityBuilder::class.java.getResourceAsStream(MODEL_RESOURCE)
             if (stream == null) {
@@ -126,14 +124,39 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         fun tokens(text: String, minLength: Int = MIN_TOKEN_LENGTH): Set<String> {
             val out = mutableSetOf<String>()
-            for (match in TOKEN_PART.findAll(text)) {
-                val token = match.value.lowercase()
-                if (token.length < minLength || isDigitsOnly(token)) {
+            var start = 0
+            while (start < text.length) {
+                val end = tokenEnd(text, start)
+                if (end == start) {
+                    start++
                     continue
                 }
-                out.add(token)
+                val token = text.substring(start, end).lowercase()
+                if (token.length >= minLength && !isDigitsOnly(token)) {
+                    out.add(token)
+                }
+                start = end
             }
             return out
+        }
+
+        private fun tokenEnd(text: String, start: Int): Int {
+            var end = start
+            while (end < text.length && text[end] in 'A'..'Z') {
+                end++
+            }
+            val upper = end - start
+            val nextIsLower = end < text.length && text[end] in 'a'..'z'
+            if (upper >= 1 && !nextIsLower) {
+                return end
+            }
+            if (upper >= 2) {
+                return end - 1
+            }
+            while (end < text.length && (text[end] in 'a'..'z' || text[end] in '0'..'9')) {
+                end++
+            }
+            return end
         }
 
         private fun isDigitsOnly(s: String): Boolean {
@@ -284,6 +307,9 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 fs.add("p:$t")
             }
             for (f in schemaFields(a)) {
+                if (f.loc == "path") {
+                    continue
+                }
                 for (t in tokens(f.leaf)) {
                     fs.add("f:$t")
                 }
@@ -304,10 +330,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         fun fieldScore(name: String, f: SchemaField): Double = prior(name) + evidence(name, f.features())
 
-        private val opEvidenceCache = java.util.concurrent.ConcurrentHashMap<String, Double>()
-
-        fun transitionScore(a: RestCallAction): Double =
-            prior("op") + opEvidenceCache.getOrPut(a.getName()) { evidence("op", opFeatures(a)) }
+        fun transitionScore(a: RestCallAction): Double = prior("op") + evidence("op", opFeatures(a))
 
         fun valueScore(name: String, value: String): Double {
             val v = value.lowercase()
@@ -589,13 +612,11 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
     private val numericRoleCandidates = listOf("1", "0", "2")
 
-    private val elevatedNumericRoleCandidates = listOf("0", "1", "2")
-
     private val privilegeReducedInPhase = mutableSetOf<String>()
 
     private val privilegeReducedByProof = mutableSetOf<String>()
 
-    private val refusedTransitionVictims = mutableSetOf<Pair<String, String>>()
+    private val skippedTransitionVictims = mutableSetOf<Pair<String, String>>()
 
     private var statefulTripleAttempts = 0
 
@@ -607,7 +628,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
     private var lastSourceCode: Int? = null
     private var lastTransitionCode: Int? = null
-    private var transitionNotFoundSeen = false
 
     private var victimRefused = false
 
@@ -642,19 +662,13 @@ class RestSecurityBuilder : TimeBoxedPhase {
         }
         val viable = mutableListOf<RestCallAction>()
         for (candidate in ranked) {
-            if (routeLooksMissing(candidate)) {
-                log.debug("Stateful-authorization transition candidate ${candidate.getName()}" +
-                        " skipped: every call on its path and parent path returned 404")
-                continue
-            }
             val values = harvestReducedRoleCandidates(candidate)
-            val roleField = roleField(candidate)
             log.debug("Stateful-authorization transition candidate ${candidate.getName()}" +
                     " score ${transitionScore(candidate)}" +
-                    " roleField ${roleField?.key}" +
+                    " roleField ${roleField(candidate)?.key}" +
                     " victimField ${victimField(candidate)?.key}" +
-                    " reducedRoleValues ${values.size}")
-            if (values.isNotEmpty()) {
+                    " reducedRoleValues $values")
+            if (values.isNotEmpty() && victimField(candidate) != null) {
                 viable.add(candidate)
             }
         }
@@ -668,26 +682,20 @@ class RestSecurityBuilder : TimeBoxedPhase {
             val transitionOp = viable[index]
             log.debug("Stateful-authorization transition chosen: ${transitionOp.getName()}" +
                     " (candidate ${index + 1} of ${viable.size})")
-            log.debug("Stateful-authorization reduced role values: ${harvestReducedRoleCandidates(transitionOp)}")
-            transitionNotFoundSeen = false
             candidateAttempts = 0
             candidateProven = false
             candidateIsLast = index == viable.lastIndex
             privilegeRestoreAttempts = 0
             privilegeReducedInPhase.retainAll(privilegeReducedByProof)
 
-            var sources = guardedSources(listOf(HttpVerb.PUT, HttpVerb.PATCH), transitionOp)
-            if (!anyAuthenticatedSuccess(sources)) {
-                sources = guardedSources(listOf(HttpVerb.POST), transitionOp)
-            }
+            val sources = guardedSources(listOf(HttpVerb.PUT, HttpVerb.PATCH, HttpVerb.POST))
             val sourceNames = mutableListOf<String>()
             for (op in sources) {
                 sourceNames.add("${op.verb}:${op.path}")
             }
             log.debug("Stateful-authorization guarded source candidates: ${sources.size} $sourceNames")
 
-            var stopSources = false
-            for (op in sources) {
+            sources@ for (op in sources) {
                 if (hasPhaseTimedOut()) {
                     log.debug("Stateful-authorization: phase timed out before source ${op.verb}:${op.path}")
                     return
@@ -705,24 +713,12 @@ class RestSecurityBuilder : TimeBoxedPhase {
                         log.debug("Stateful-authorization: phase timed out on source ${op.verb}:${op.path}")
                         return
                     }
-                    if (statefulTripleAttempts >= MAX_STATEFUL_TRIPLE_ATTEMPTS) {
-                        log.debug("Stateful-authorization: attempt cap $MAX_STATEFUL_TRIPLE_ATTEMPTS reached")
-                        return
-                    }
-                    if (candidateCapReached()) {
-                        stopSources = true
-                        break
+                    if (!attemptAllowed()) {
+                        break@sources
                     }
                     if (buildStatefulAuthzTriple(victimSlice, transitionOp)) {
                         break
                     }
-                    if (transitionNotFoundSeen) {
-                        stopSources = true
-                        break
-                    }
-                }
-                if (stopSources) {
-                    break
                 }
             }
             if (statefulTripleAttempts >= MAX_STATEFUL_TRIPLE_ATTEMPTS) {
@@ -734,9 +730,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
                     "Stateful-authorization transition ${transitionOp.getName()} not proven after" +
                         " $candidateAttempts attempts; trying the next candidate"
                 )
-            } else if (transitionNotFoundSeen) {
-                log.debug("Stateful-authorization transition ${transitionOp.getName()} returned 404 after a 2xx source;" +
-                        " trying the next candidate")
             } else {
                 log.debug("Stateful-authorization transition ${transitionOp.getName()} exhausted its sources after" +
                         " $candidateAttempts attempts, proven $candidateProven")
@@ -745,11 +738,11 @@ class RestSecurityBuilder : TimeBoxedPhase {
         log.debug("Stateful-authorization: sources exhausted after $statefulTripleAttempts triple attempts")
     }
 
-    private fun guardedSources(verbs: List<HttpVerb>, transitionOp: RestCallAction): List<RestCallAction> {
+    private fun guardedSources(verbs: List<HttpVerb>): List<RestCallAction> {
         val out = mutableListOf<RestCallAction>()
         for (verb in verbs) {
             for (op in RestIndividualSelectorUtils.getAllActionDefinitions(actionDefinitions, verb)) {
-                if (op.path == transitionOp.path) {
+                if (looksLikePermissionReducingTransition(op)) {
                     continue
                 }
                 val denied = RestIndividualSelectorUtils.findIndividuals(
@@ -762,19 +755,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
         }
 
         return out
-    }
-
-    private fun anyAuthenticatedSuccess(ops: List<RestCallAction>): Boolean {
-        for (op in ops) {
-            val allowed = RestIndividualSelectorUtils.findIndividuals(
-                individualsInSolution, op.verb, op.path,
-                statusGroup = StatusGroup.G_2xx, authenticated = true
-            )
-            if (allowed.isNotEmpty()) {
-                return true
-            }
-        }
-        return false
     }
 
     private fun victimSlicesOn(source: RestCallAction): List<RestIndividual> {
@@ -825,7 +805,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         val victimAuth = victimSlice.seeMainExecutableActions().last().auth
 
         val pair = transitionDef.getName() to victimAuth.name
-        if (refusedTransitionVictims.contains(pair)) {
+        if (skippedTransitionVictims.contains(pair)) {
             log.debug("Stateful-authorization: ${transitionDef.getName()} already refused victim '${victimAuth.name}'")
             return false
         }
@@ -848,6 +828,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         log.debug("Stateful-authorization victim '${victimAuth.name}' current roles $current, reduced role values $roleValues")
 
         victimRefused = false
+        lastTransitionCode = null
 
         for (operator in operators) {
             val outcome = tryReducedRoles(victimSlice, transitionDef, roleValues, operator, victimAuth)
@@ -856,9 +837,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
             }
         }
 
-        val src = lastSourceCode
-        val operatorsRefused = lastTransitionCode == 401 || lastTransitionCode == 403
-        if (operatorsRefused && src != null && StatusGroup.G_2xx.isInGroup(src)) {
+        if (lastTransitionCode == 401 || lastTransitionCode == 403) {
             val outcome = restoreOperatorsAndRetry(victimSlice, transitionDef, roleValues, operators, victimAuth)
             if (outcome != RoleAttempt.NEXT) {
                 return outcome == RoleAttempt.TRIPLE_BUILT
@@ -866,7 +845,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         }
 
         if (victimRefused) {
-            refusedTransitionVictims.add(pair)
+            skippedTransitionVictims.add(pair)
             LoggingUtil.getInfoLogger().info(
                 "Stateful-authorization: ${transitionDef.getName()} refused or rejected every attempt on victim" +
                     " '${victimAuth.name}'; that victim is skipped for this transition"
@@ -892,20 +871,27 @@ class RestSecurityBuilder : TimeBoxedPhase {
             if (statefulTripleAttempts == before) {
                 continue
             }
-            if (lastSourceCode == null) {
+            val src = lastSourceCode
+            if (src == null) {
                 noStatusRecorded(transitionDef, victimAuth.name, operator.name)
                 return RoleAttempt.STOP_VICTIM
             }
-            if (transitionRefusedAfterSource()) {
-                victimRefused = true
-            }
-            if (privilegeReducedInPhase.contains(victimAuth.name)
-                || refusedTransitionVictims.contains(transitionDef.getName() to victimAuth.name)) {
+            if (!StatusGroup.G_2xx.isInGroup(src)) {
+                if (src == 401 || src == 403) skippedTransitionVictims.add(transitionDef.getName() to victimAuth.name)
                 return RoleAttempt.STOP_VICTIM
             }
-            if (!transitionRejectedRoleValue()) {
+            val code = lastTransitionCode ?: return RoleAttempt.NEXT
+            if (StatusGroup.G_2xx.isInGroup(code) || code == 404) {
+                return RoleAttempt.STOP_VICTIM
+            }
+            if (code == 401 || code == 403) {
+                victimRefused = true
                 return RoleAttempt.NEXT
             }
+            if (code < 400 || code > 599) {
+                return RoleAttempt.NEXT
+            }
+            victimRefused = true
         }
         return RoleAttempt.NEXT
     }
@@ -917,42 +903,32 @@ class RestSecurityBuilder : TimeBoxedPhase {
         operators: List<HttpWsAuthenticationInfo>,
         victimAuth: HttpWsAuthenticationInfo
     ): RoleAttempt {
-        val exclude = roleValues.firstOrNull() ?: ""
-        val plans = mutableMapOf<String, List<List<Pair<String, String>>>>()
-        var anyPlan = false
-        for (operator in operators) {
-            val operatorPlans = restorePlans(transitionDef, operator, exclude)
-            plans[operator.name] = operatorPlans
-            if (operatorPlans.isNotEmpty()) {
-                anyPlan = true
-            }
-        }
-        if (!anyPlan) {
+        val plan = restorePlan(transitionDef)
+        if (plan.isEmpty()) {
             LoggingUtil.getInfoLogger().info(
                 "Stateful-authorization restore unavailable on ${transitionDef.getName()}:" +
                     " no elevated role value for the operators of victim '${victimAuth.name}'"
             )
+            return RoleAttempt.NEXT
         }
 
         for (operator in operators) {
-            for (plan in plans.getValue(operator.name)) {
-                if (hasPhaseTimedOut() || !attemptAllowed()) return RoleAttempt.STOP_VICTIM
-                if (privilegeRestoreAttempts >= MAX_PRIVILEGE_RESTORES) {
-                    LoggingUtil.getInfoLogger().info(
-                        "Stateful-authorization restore budget of $MAX_PRIVILEGE_RESTORES spent on" +
-                            " ${transitionDef.getName()}"
-                    )
-                    return RoleAttempt.NEXT
-                }
+            if (hasPhaseTimedOut() || !attemptAllowed()) return RoleAttempt.STOP_VICTIM
+            if (privilegeRestoreAttempts >= MAX_PRIVILEGE_RESTORES) {
+                LoggingUtil.getInfoLogger().info(
+                    "Stateful-authorization restore budget of $MAX_PRIVILEGE_RESTORES spent on" +
+                        " ${transitionDef.getName()}"
+                )
+                return RoleAttempt.NEXT
+            }
 
-                if (!restorePrivilege(transitionDef, victimAuth, operator, plan, victimSlice)) {
-                    continue
-                }
+            if (!restorePrivilege(transitionDef, victimAuth, operator, plan, victimSlice)) {
+                continue
+            }
 
-                val outcome = tryReducedRoles(victimSlice, transitionDef, roleValues, operator, victimAuth)
-                if (outcome == RoleAttempt.TRIPLE_BUILT || outcome == RoleAttempt.STOP_VICTIM) {
-                    return outcome
-                }
+            val outcome = tryReducedRoles(victimSlice, transitionDef, roleValues, operator, victimAuth)
+            if (outcome == RoleAttempt.TRIPLE_BUILT || outcome == RoleAttempt.STOP_VICTIM) {
+                return outcome
             }
         }
         return RoleAttempt.NEXT
@@ -963,17 +939,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
             "Stateful-authorization attempt on ${transitionDef.getName()} recorded no status code" +
                 " (victim '$victim', operator '$operator'); trying the next victim or source"
         )
-    }
-
-    private fun transitionRefusedAfterSource(): Boolean {
-        val src = lastSourceCode ?: return false
-        val code = lastTransitionCode ?: return false
-        return StatusGroup.G_2xx.isInGroup(src) && (code == 401 || code == 403 || transitionRejectedRoleValue())
-    }
-
-    private fun transitionRejectedRoleValue(): Boolean {
-        val code = lastTransitionCode ?: return false
-        return code in 400..599 && code !in setOf(401, 403, 404)
     }
 
     private fun statusIn(ei: EvaluatedIndividual<RestIndividual>, a: RestCallAction): Int? {
@@ -1004,13 +969,12 @@ class RestSecurityBuilder : TimeBoxedPhase {
             log.debug("Stateful-authorization: could not target victim '${victimAuth.name}' on ${transition.getName()}")
             return false
         }
-        val reduced = setRoleFieldToReduced(transition, reducedRole)
+        val reduced = setRoleFieldToReduced(transition, reducedRole, targeted)
         if (reduced == null) {
             log.debug("Stateful-authorization: could not set reduced role '$reducedRole' on ${transition.getName()}")
             return false
         }
-        keepOnlyTargetFields(transition, targeted + reduced)
-        setUserNameFieldsToVictim(transition, victimAuth, targeted)
+        trimToTargetFields(transition, targeted + reduced, victimAuth)
         base.addMainActionInEmptyEnterpriseGroup(action = transition)
 
         val followUp = source.copy() as RestCallAction
@@ -1047,15 +1011,11 @@ class RestSecurityBuilder : TimeBoxedPhase {
         val transitionAllowed = transitionCode != null && StatusGroup.G_2xx.isInGroup(transitionCode)
 
         if (transitionCode == 404 && sourceAllowed) {
-            if (candidateProven) {
-                refusedTransitionVictims.add(transitionDef.getName() to victimAuth.name)
-                LoggingUtil.getInfoLogger().info(
-                    "Stateful-authorization: proven transition ${transitionDef.getName()} returned 404 for victim" +
-                        " '${victimAuth.name}'; that victim is skipped for this transition"
-                )
-            } else {
-                transitionNotFoundSeen = true
-            }
+            skippedTransitionVictims.add(transitionDef.getName() to victimAuth.name)
+            LoggingUtil.getInfoLogger().info(
+                "Stateful-authorization: transition ${transitionDef.getName()} returned 404 for victim" +
+                    " '${victimAuth.name}'; that victim is skipped for this transition"
+            )
         }
         val observed = "${sourceCode ?: "-"}/${transitionCode ?: "-"}/${followUpCode ?: "-"}"
 
@@ -1073,13 +1033,19 @@ class RestSecurityBuilder : TimeBoxedPhase {
             return false
         }
 
-        if (StatusGroup.G_2xx.isInGroup(followUpCode) && !reLoginProbeConfirmsPrivilegeRemoved(victimSlice)) {
-            LoggingUtil.getInfoLogger().info(
-                "Discarded an UNCONFIRMED stateful-authorization (MR-A1) attempt on ${source.getName()}:" +
-                    " re-logging the victim in did not show the privilege removed" +
-                    " (victim '${victimAuth.name}', operator '${operator.name}', codes $observed)"
-            )
-            return false
+        if (StatusGroup.G_2xx.isInGroup(followUpCode)) {
+            val confirmed = reLoginProbeConfirmsPrivilegeRemoved(victimSlice, ei)
+            if (confirmed != true) {
+                if (confirmed == false) {
+                    privilegeReducedInPhase.remove(victimAuth.name)
+                }
+                LoggingUtil.getInfoLogger().info(
+                    "Discarded an UNCONFIRMED stateful-authorization (MR-A1) attempt on ${source.getName()}:" +
+                        " re-logging the victim in did not show the privilege removed" +
+                        " (victim '${victimAuth.name}', operator '${operator.name}', codes $observed)"
+                )
+                return false
+            }
         }
 
         LoggingUtil.getInfoLogger().info(
@@ -1107,55 +1073,69 @@ class RestSecurityBuilder : TimeBoxedPhase {
         return true
     }
 
-    private fun lastRecordedStatus(individual: RestIndividual, ei: EvaluatedIndividual<RestIndividual>): Int? {
-        var last: Int? = null
-        for (a in individual.seeMainExecutableActions()) {
-            val code = statusIn(ei, a)
-            if (code != null) {
-                last = code
+    private fun callsBeforeSourceMatchTriple(
+        run: RestIndividual,
+        ei: EvaluatedIndividual<RestIndividual>,
+        tripleEi: EvaluatedIndividual<RestIndividual>
+    ): Boolean {
+        val actions = run.seeMainExecutableActions()
+        for (i in 0 until actions.size - 1) {
+            val code = statusIn(ei, actions[i]) ?: return false
+            val original = statusIn(tripleEi, actions[i]) ?: return false
+            if (code / 100 != original / 100) {
+                return false
             }
         }
-        return last
+        return true
     }
 
-    private fun reLoginProbeConfirmsPrivilegeRemoved(victimSlice: RestIndividual): Boolean {
+    private fun reLoginProbeConfirmsPrivilegeRemoved(
+        victimSlice: RestIndividual,
+        tripleEi: EvaluatedIndividual<RestIndividual>
+    ): Boolean? {
 
         val probe = victimSlice.copy() as RestIndividual
         probe.modifySampleType(SampleType.SECURITY)
         val ei = fitness.computeWholeAchievedCoverageForPostProcessing(probe)
             ?: return reLoginProbeInconclusive("the probe could not be evaluated")
+        if (!callsBeforeSourceMatchTriple(probe, ei, tripleEi)) {
+            return reLoginProbeInconclusive("a call before the source of the replayed slice changed status group")
+        }
+        val sourceCode = statusIn(ei, probe.seeMainExecutableActions().last())
+            ?: return reLoginProbeInconclusive("the source of the replayed slice recorded no status code")
 
-        val lastObserved = lastRecordedStatus(probe, ei)
-            ?: return reLoginProbeInconclusive("no call of the replayed slice recorded a status code")
-
-        if (lastObserved != 403) {
+        if (StatusGroup.G_2xx.isInGroup(sourceCode)) {
             return false
+        }
+        if (sourceCode != 403) {
+            return reLoginProbeInconclusive("re-logging the victim in ended in $sourceCode on the source")
         }
 
         val control = victimSlice.copy() as RestIndividual
         control.modifySampleType(SampleType.SECURITY)
-        for (a in control.seeMainExecutableActions()) {
-            a.auth = HttpWsNoAuth()
-        }
+        control.seeMainExecutableActions().last().auth = HttpWsNoAuth()
         val cei = fitness.computeWholeAchievedCoverageForPostProcessing(control)
-            ?: return reLoginProbeInconclusive("the replayed slice sent without credentials could not be evaluated")
-        val anonymousCode = lastRecordedStatus(control, cei)
+            ?: return reLoginProbeInconclusive("the anonymous control could not be evaluated")
+        if (!callsBeforeSourceMatchTriple(control, cei, tripleEi)) {
+            return reLoginProbeInconclusive("a call before the source of the anonymous control changed status group")
+        }
+        val anonymousCode = statusIn(cei, control.seeMainExecutableActions().last())
         LoggingUtil.getInfoLogger().info(
             "Stateful-authorization anonymous control: ${control.seeMainExecutableActions().last().getName()}" +
                 "=${anonymousCode ?: "-"}"
         )
         if (anonymousCode == null) {
-            return reLoginProbeInconclusive("no call of the replayed slice sent without credentials recorded a status code")
+            return reLoginProbeInconclusive("the source sent without credentials recorded no status code")
         }
         if (anonymousCode == 403) {
-            return reLoginProbeInconclusive("the replayed slice sent without credentials also ended in 403")
+            return reLoginProbeInconclusive("the source sent without credentials also ended in 403")
         }
         return true
     }
 
-    private fun reLoginProbeInconclusive(reason: String): Boolean {
+    private fun reLoginProbeInconclusive(reason: String): Boolean? {
         LoggingUtil.getInfoLogger().info("Stateful-authorization re-login probe INCONCLUSIVE: $reason")
-        return false
+        return null
     }
 
     private fun rankPermissionReducingTransitions(): List<RestCallAction> {
@@ -1198,7 +1178,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 continue
             }
             val score = fieldScore("victim", f)
-            if (best == null || score > bestScore) {
+            if (score > bestScore) {
                 best = f
                 bestScore = score
             }
@@ -1218,8 +1198,16 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
     private fun reducedRoleValues(field: SchemaField, current: List<String>): List<String> {
         val raw = when (field.kind) {
-            "enum" -> field.enumValues.sortedByDescending { lowMinusHigh(it) }
-            "bool" -> if (current.firstOrNull()?.lowercase() == "false") listOf("true") else listOf("false")
+            "enum" -> {
+                val low = mutableListOf<String>()
+                for (v in field.enumValues) {
+                    if (v != "EVOMASTER" && lowMinusHigh(v) >= 0.0) {
+                        low.add(v)
+                    }
+                }
+                low.sortedByDescending { lowMinusHigh(it) }
+            }
+            "bool" -> listOf("false")
             "array" -> listOf(emptyRoleList)
             "num" -> numericRoleCandidates
             "str" -> tableValues("lowstr")
@@ -1262,66 +1250,30 @@ class RestSecurityBuilder : TimeBoxedPhase {
         return out
     }
 
-    private fun restoreValues(field: SchemaField, snapshot: String?, exclude: String): List<String> {
-        if (snapshot != null && lowMinusHigh(snapshot) <= 0.0) {
-            return if (snapshot == exclude) emptyList() else listOf(snapshot)
-        }
-        val raw = when (field.kind) {
+    private fun restoreValue(field: SchemaField): String? {
+        return when (field.kind) {
             "enum" -> {
-                val ranked = field.enumValues.sortedBy { lowMinusHigh(it) }
-                val high = mutableListOf<String>()
-                for (v in ranked) {
-                    if (lowMinusHigh(v) < 0.0) {
-                        high.add(v)
+                var best: String? = null
+                for (v in field.enumValues) {
+                    if (lowMinusHigh(v) < 0.0 && (best == null || lowMinusHigh(v) < lowMinusHigh(best))) {
+                        best = v
                     }
                 }
-                if (high.isNotEmpty()) high else ranked
+                best
             }
-            "bool" -> listOf("true")
-            "num" -> elevatedNumericRoleCandidates
-            "str" -> tableValues("highstr")
-            else -> emptyList()
+            "bool" -> "true"
+            "num" -> "0"
+            else -> null
         }
-        val out = mutableListOf<String>()
-        for (v in raw) {
-            if (v != exclude && v !in out) {
-                out.add(v)
-            }
-        }
-        return out
     }
 
-    private fun restorePlans(
-        transition: RestCallAction,
-        account: HttpWsAuthenticationInfo,
-        exclude: String
-    ): List<List<Pair<String, String>>> {
-        val fields = restoreFields(transition)
-        val snapshot = victimSnapshot(account, transition, fields)
-        val perField = mutableListOf<Pair<String, List<String>>>()
-        for (f in fields) {
-            val values = restoreValues(f, snapshot[f.key], exclude)
-            if (values.isNotEmpty()) {
-                perField.add(f.key to values)
-            }
+    private fun restorePlan(transition: RestCallAction): List<Pair<String, String>> {
+        val plan = mutableListOf<Pair<String, String>>()
+        for (f in restoreFields(transition)) {
+            val v = restoreValue(f) ?: continue
+            plan.add(f.key to v)
         }
-        var longest = 0
-        for (entry in perField) {
-            if (entry.second.size > longest) {
-                longest = entry.second.size
-            }
-        }
-        val rounds = minOf(longest, MAX_PRIVILEGE_RESTORES)
-        val plans = mutableListOf<List<Pair<String, String>>>()
-        for (j in 0 until rounds) {
-            val plan = mutableListOf<Pair<String, String>>()
-            for (entry in perField) {
-                val values = entry.second
-                plan.add(entry.first to values[minOf(j, values.size - 1)])
-            }
-            plans.add(plan)
-        }
-        return plans
+        return plan
     }
 
     private fun restorePrivilege(
@@ -1355,8 +1307,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         if (setKeys.isEmpty()) {
             return restoreSkipped(action, target.name, "no role field accepted the restore values $planValues")
         }
-        keepOnlyTargetFields(action, targeted + setKeys)
-        setUserNameFieldsToVictim(action, target, targeted)
+        trimToTargetFields(action, targeted + setKeys, target)
 
         val base = victimSlice.copy() as RestIndividual
         base.addMainActionInEmptyEnterpriseGroup(action = action)
@@ -1376,9 +1327,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 " by \'${restorer.name}\' with role \'${planValues.joinToString(",")}\' on ${action.getName()} -> ${code ?: "-"}"
         )
         if (accepted) {
-            privilegeReducedInPhase.remove(target.name)
-            privilegeReducedByProof.remove(target.name)
-            refusedTransitionVictims.clear()
+            skippedTransitionVictims.clear()
         }
         return accepted
     }
@@ -1393,9 +1342,19 @@ class RestSecurityBuilder : TimeBoxedPhase {
     private fun normalize(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
 
     private fun setField(f: SchemaField, value: String): Boolean {
-        val accepted = try { f.value.setFromStringValue(value) } catch (e: Exception) { false }
+        val g = f.value
+        var accepted = try { g.setFromStringValue(value) } catch (e: Exception) { false }
+        if (!accepted && g is EnumGene<*>) {
+            for (i in g.values.indices) {
+                if (g.values[i].toString() == value) {
+                    g.index = i
+                    accepted = true
+                    break
+                }
+            }
+        }
         if (!accepted) return false
-        activateAncestors(f.value)
+        activateAncestors(g)
         return true
     }
 
@@ -1405,7 +1364,10 @@ class RestSecurityBuilder : TimeBoxedPhase {
         while (p is Gene) {
             when (p) {
                 is SelectableWrapperGene -> p.isActive = true
-                is ChoiceGene<*> -> p.selectActiveGene(p.getViewOfChildren().indexOf(child))
+                is ChoiceGene<*> -> {
+                    val i = p.getViewOfChildren().indexOf(child)
+                    if (i >= 0) p.selectActiveGene(i)
+                }
             }
             child = p
             p = p.parent
@@ -1423,19 +1385,16 @@ class RestSecurityBuilder : TimeBoxedPhase {
         return true
     }
 
-    private fun loginKeys(victimAuth: HttpWsAuthenticationInfo): Set<String> {
-        val payload = victimAuth.endpointCallLogin?.call?.payload ?: return emptySet()
-        val name = victimAuth.name
-        val keys = mutableSetOf<String>()
+    private fun payloadPairs(a: HttpWsAuthenticationInfo): List<Pair<String, String>> {
+        val payload = a.endpointCallLogin?.call?.payload ?: return emptyList()
+        val out = mutableListOf<Pair<String, String>>()
         try {
             val node = ObjectMapper().readTree(payload)
             if (node.isObject) {
                 for (entry in node.fields()) {
-                    if (entry.value.isTextual && entry.value.asText() == name) {
-                        keys.add(entry.key)
-                    }
+                    if (entry.value.isTextual) out.add(entry.key to entry.value.asText())
                 }
-                if (keys.isNotEmpty()) return keys
+                return out
             }
         } catch (e: Exception) {
         }
@@ -1443,8 +1402,45 @@ class RestSecurityBuilder : TimeBoxedPhase {
             val kv = pair.split("=", limit = 2)
             if (kv.size == 2) {
                 val v = try { java.net.URLDecoder.decode(kv[1], "UTF-8") } catch (e: Exception) { kv[1] }
-                if (v == name) keys.add(kv[0])
+                out.add(kv[0] to v)
             }
+        }
+        return out
+    }
+
+    private val loginNameCache = mutableMapOf<String, String>()
+
+    private fun loginName(a: HttpWsAuthenticationInfo): String = loginNameCache.getOrPut(a.name) { findLoginName(a) }
+
+    private fun findLoginName(a: HttpWsAuthenticationInfo): String {
+        val pairs = payloadPairs(a)
+        for (p in pairs) {
+            if (p.second == a.name) return a.name
+        }
+        for (p in pairs) {
+            if (seenInResponses(p.first, p.second)) return p.second
+        }
+        return a.name
+    }
+
+    private fun seenInResponses(key: String, value: String): Boolean {
+        val keys = setOf(normalize(key))
+        for (ea in RestIndividualSelectorUtils.findEvaluatedActions(individualsInSolution, statusGroup = StatusGroup.G_2xx)) {
+            val body = (ea.result as RestCallResult).getBody() ?: continue
+            if (!body.contains(value)) continue
+            val node = try { ObjectMapper().readTree(body) } catch (e: Exception) { continue }
+            val found = mutableListOf<JsonNode>()
+            collectVictimObjects(node, value, keys, found)
+            if (found.isNotEmpty()) return true
+        }
+        return false
+    }
+
+    private fun loginKeys(a: HttpWsAuthenticationInfo): Set<String> {
+        val login = loginName(a)
+        val keys = mutableSetOf<String>()
+        for (p in payloadPairs(a)) {
+            if (p.second == login) keys.add(p.first)
         }
         return keys
     }
@@ -1477,6 +1473,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         transition: RestCallAction
     ): List<ScoredObject> {
         val idKeys = identityKeys(victimAuth, victimLeaf)
+        val login = loginName(victimAuth)
         val mapper = ObjectMapper()
         val prefix = transition.path.toString().substringBefore("{")
         val objects = mutableListOf<ScoredObject>()
@@ -1486,12 +1483,12 @@ class RestSecurityBuilder : TimeBoxedPhase {
             val action = ea.action as RestCallAction
             val result = ea.result as RestCallResult
             val body = result.getBody() ?: continue
-            if (!body.contains(victimAuth.name)) continue
+            if (!body.contains(login)) continue
             val node = try { mapper.readTree(body) } catch (e: Exception) { continue }
             val found = mutableListOf<JsonNode>()
-            collectVictimObjects(node, victimAuth.name, idKeys, found)
+            collectVictimObjects(node, login, idKeys, found)
             for (o in found) {
-                objects.add(ScoredObject(action.verb, action.path.toString(), o, matchingKeys(o, victimAuth.name, idKeys)))
+                objects.add(ScoredObject(action.verb, action.path.toString(), o, matchingKeys(o, login, idKeys)))
             }
         }
         return objects.sortedWith(Comparator { a, b -> compareVictimObjects(a, b, prefix) })
@@ -1569,22 +1566,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
         return out
     }
 
-    private fun victimSnapshot(
-        victimAuth: HttpWsAuthenticationInfo,
-        transition: RestCallAction,
-        fields: List<SchemaField>
-    ): Map<String, String> {
-        val objects = victimGetObjects(victimAuth, transition)
-        val snapshot = mutableMapOf<String, String>()
-        for (f in fields) {
-            val v = objectValue(objects, normalize(f.leaf))
-            if (v != null) {
-                snapshot[f.key] = v
-            }
-        }
-        return snapshot
-    }
-
     private fun victimRoleValues(
         victimAuth: HttpWsAuthenticationInfo,
         transition: RestCallAction,
@@ -1606,7 +1587,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         val out = mutableListOf<String>()
         for (entry in node.fields()) {
             val nk = normalize(entry.key)
-            if (!leaf.startsWith(nk)) {
+            if (nk.isEmpty() || !leaf.startsWith(nk)) {
                 continue
             }
             val v = entry.value
@@ -1624,7 +1605,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
     private fun setUserTargetToVictim(action: RestCallAction, victimAuth: HttpWsAuthenticationInfo): List<String>? {
         val vf = victimField(action) ?: return null
         val objects = victimObjects(victimAuth, vf.leaf, action)
-        if (!placeVictimValue(vf, victimAuth.name, objects)) {
+        if (!placeVictimValue(vf, loginName(victimAuth), objects)) {
             return null
         }
         val set = mutableListOf(vf.key)
@@ -1632,7 +1613,8 @@ class RestSecurityBuilder : TimeBoxedPhase {
             val pathField = bestField(action, "victim", true)
             if (pathField != null) {
                 val id = victimId(objects, normalize(pathField.leaf))
-                if (id != null && setField(pathField, id)) set.add(pathField.key)
+                if (id == null || !setField(pathField, id)) return null
+                set.add(pathField.key)
             }
         }
         return set
@@ -1655,16 +1637,37 @@ class RestSecurityBuilder : TimeBoxedPhase {
         return false
     }
 
-    private fun setRoleFieldToReduced(action: RestCallAction, reducedRole: String): List<String>? {
+    private fun setRoleValue(f: SchemaField, value: String): Boolean =
+        if (value == emptyRoleList) clearArray(f) else setField(f, value)
+
+    private fun setRoleFieldToReduced(action: RestCallAction, reducedRole: String, targeted: List<String>): List<String>? {
         val f = roleField(action) ?: return null
-        val ok = if (reducedRole == emptyRoleList) clearArray(f) else setField(f, reducedRole)
-        return if (ok) listOf(f.key) else null
+        if (!setRoleValue(f, reducedRole)) return null
+        val set = mutableListOf(f.key)
+        for (other in restoreFields(action)) {
+            if (other.key == f.key || other.key in targeted) continue
+            val v = reducedRoleValues(other, emptyList()).firstOrNull() ?: continue
+            if (setRoleValue(other, v)) set.add(other.key)
+        }
+        return set
     }
 
-    private fun keepOnlyTargetFields(action: RestCallAction, keep: List<String>) {
+    private fun trimToTargetFields(action: RestCallAction, keep: List<String>, account: HttpWsAuthenticationInfo) {
+        val fields = schemaFields(action)
+        val login = loginName(account)
+        val loginKeys = identityKeys(account, "")
+        val kept = keep.toMutableList()
+        for (f in fields) {
+            if (f.loc == "path" || f.kind != "str" || f.key in kept || normalize(f.leaf) !in loginKeys) continue
+            if (setField(f, login)) kept.add(f.key)
+        }
         val removed = mutableListOf<String>()
-        for (f in schemaFields(action)) {
-            if (f.key in keep) continue
+        for (f in fields) {
+            var inKeep = false
+            for (k in kept) {
+                if (k == f.key || k.startsWith(f.key + ".") || k.startsWith(f.key + "[]")) inKeep = true
+            }
+            if (inKeep) continue
             val gene = f.gene
             val topLevelBody = f.loc == "body" && "." !in f.name
             if ((topLevelBody || f.loc == "query") && gene is OptionalGene && gene.isActive) {
@@ -1672,55 +1675,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 removed.add(f.name)
             }
         }
-        log.debug("Stateful-authorization: removed optional fields $removed from ${action.getName()}")
-    }
-
-    private fun setUserNameFieldsToVictim(
-        action: RestCallAction,
-        victimAuth: HttpWsAuthenticationInfo,
-        targeted: List<String>
-    ) {
-        val idKeys = identityKeys(victimAuth, "")
-        val set = mutableListOf<String>()
-        for (f in schemaFields(action)) {
-            if (f.loc != "body" || f.kind != "str" || f.key in targeted || normalize(f.leaf) !in idKeys) {
-                continue
-            }
-            if (setField(f, victimAuth.name)) {
-                set.add(f.name)
-            }
-        }
-        if (set.isNotEmpty()) {
-            log.debug("Stateful-authorization: set user-name fields $set to '${victimAuth.name}' on ${action.getName()}")
-        }
-    }
-
-    private fun routeLooksMissing(candidate: RestCallAction): Boolean {
-        val path = candidate.path.toString()
-        if (!path.substringAfterLast("/").startsWith("{")) {
-            return false
-        }
-        val parent = path.substringBeforeLast("/")
-        if (parent.contains("{")) {
-            return false
-        }
-        var calledParent = false
-        var all404 = true
-        for (ea in RestIndividualSelectorUtils.findEvaluatedActions(individualsInSolution, authenticated = true)) {
-            val action = ea.action as RestCallAction
-            val p = action.path.toString()
-            if (p != path && p != parent) {
-                continue
-            }
-            if (p == parent) {
-                calledParent = true
-            }
-            val code = (ea.result as RestCallResult).getStatusCode()
-            if (code != 404) {
-                all404 = false
-            }
-        }
-        return calledParent && all404
+        log.debug("Stateful-authorization: kept $kept, removed optional fields $removed from ${action.getName()}")
     }
 
     private fun addForInjections() {

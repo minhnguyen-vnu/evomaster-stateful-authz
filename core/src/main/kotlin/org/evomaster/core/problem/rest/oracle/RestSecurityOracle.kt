@@ -560,6 +560,9 @@ class RestSecurityOracle {
         }
 
         val actions = individual.seeMainExecutableActions()
+        if (actions.size < 3) {
+            return
+        }
 
         fun resultOf(a: RestCallAction): RestCallResult? =
             actionResults.find { it.sourceLocalId == a.getLocalId() } as RestCallResult?
@@ -569,49 +572,30 @@ class RestSecurityOracle {
             return StatusGroup.G_2xx.isInGroup(code)
         }
 
-        for (srcIndex in actions.indices) {
-            val source = actions[srcIndex]
-            if (source.auth is NoAuth
-                || !isAllowed(source)
-                || source.verb !in RestSecurityBuilder.TRANSITION_VERBS
-                || RestSecurityBuilder.looksLikePermissionReducingTransition(source)) {
-                continue
-            }
+        val followUpIndex = actions.size - 1
+        val source = actions[followUpIndex - 2]
+        val t = actions[followUpIndex - 1]
+        val followUp = actions[followUpIndex]
 
-            for (followUpIndex in (srcIndex + 1) until actions.size) {
-                val followUp = actions[followUpIndex]
-
-                if (followUp.getName() != source.getName() || followUp.auth.isDifferentFrom(source.auth)
-                    || !isAllowed(followUp)) {
-                    continue
-                }
-
-                var hasTransition = false
-                for (tIndex in (srcIndex + 1) until followUpIndex) {
-                    val t = actions[tIndex]
-                    if (t.auth.isDifferentFrom(source.auth)
-                        && isAllowed(t)
-                        && RestSecurityBuilder.looksLikePermissionReducingTransition(t)) {
-                        hasTransition = true
-                        break
-                    }
-                }
-                if (!hasTransition) {
-                    continue
-                }
-
-                val scenarioId = idMapper.handleLocalTarget(
-                    idMapper.getFaultDescriptiveId(
-                        ExperimentalFaultCategory.SECURITY_STATEFUL_AUTHORIZATION, followUp.getName()
-                    )
-                )
-                fv.updateTarget(scenarioId, 1.0, followUpIndex)
-                resultOf(followUp)!!.addFault(
-                    DetectedFault(ExperimentalFaultCategory.SECURITY_STATEFUL_AUTHORIZATION, followUp.getName(), null)
-                )
-                return
-            }
+        if (source.auth is NoAuth || !isAllowed(source) || RestSecurityBuilder.looksLikePermissionReducingTransition(source)) {
+            return
         }
+        if (!t.auth.isDifferentFrom(source.auth) || !isAllowed(t) || !RestSecurityBuilder.looksLikePermissionReducingTransition(t)) {
+            return
+        }
+        if (followUp.getName() != source.getName() || followUp.auth.isDifferentFrom(source.auth) || !isAllowed(followUp)) {
+            return
+        }
+
+        val scenarioId = idMapper.handleLocalTarget(
+            idMapper.getFaultDescriptiveId(
+                ExperimentalFaultCategory.SECURITY_STATEFUL_AUTHORIZATION, followUp.getName()
+            )
+        )
+        fv.updateTarget(scenarioId, 1.0, followUpIndex)
+        resultOf(followUp)!!.addFault(
+            DetectedFault(ExperimentalFaultCategory.SECURITY_STATEFUL_AUTHORIZATION, followUp.getName(), null)
+        )
     }
 
 
