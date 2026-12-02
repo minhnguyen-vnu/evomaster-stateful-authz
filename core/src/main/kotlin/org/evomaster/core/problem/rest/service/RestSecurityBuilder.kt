@@ -1144,7 +1144,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 return RoleAttempt.NEXT
             }
 
-            if (!restorePrivilege(transitionDef, victimAuth, operator, plan, victimSlice)) {
+            if (!restorePrivilege(transitionDef, victimAuth, operator, plan)) {
                 continue
             }
 
@@ -1503,8 +1503,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
         transitionDef: RestCallAction,
         restorer: HttpWsAuthenticationInfo,
         target: HttpWsAuthenticationInfo,
-        plan: List<Pair<String, String>>,
-        victimSlice: RestIndividual
+        plan: List<Pair<String, String>>
     ): Boolean {
 
         val action = transitionDef.copy() as RestCallAction
@@ -1532,12 +1531,9 @@ class RestSecurityBuilder : TimeBoxedPhase {
         }
         trimToTargetFields(action, targeted + setKeys, target)
 
-        val base = victimSlice.copy() as RestIndividual
-        base.addMainActionInEmptyEnterpriseGroup(action = action)
+        val base = RestIndividual(mutableListOf(action), SampleType.SECURITY)
         base.doInitializeLocalId()
-        base.modifySampleType(SampleType.SECURITY)
         base.ensureFlattenedStructure()
-        base.fixResourceForwardLinks()
 
         val ei = fitness.computeWholeAchievedCoverageForPostProcessing(base)
             ?: return restoreSkipped(action, target.name, "the call could not be evaluated")
