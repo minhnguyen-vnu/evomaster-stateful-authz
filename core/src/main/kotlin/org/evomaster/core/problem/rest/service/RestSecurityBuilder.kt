@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.google.inject.Inject
 import com.webfuzzing.commons.faults.DefinedFaultCategory
+import edu.stanford.nlp.io.EncodingPrintWriter
 import org.evomaster.core.EMConfig
 import javax.annotation.PostConstruct
 
@@ -27,6 +28,7 @@ import org.evomaster.core.problem.rest.param.BodyParam
 import org.evomaster.core.problem.rest.param.PathParam
 import org.evomaster.core.problem.rest.param.QueryParam
 import org.evomaster.core.problem.rest.resource.RestResourceCalls
+import org.evomaster.core.problem.rest.seeding.postman.pojos.Body
 import org.evomaster.core.problem.rest.service.sampler.AbstractRestSampler
 import org.evomaster.core.problem.security.service.SSRFAnalyser
 import org.evomaster.core.search.gene.string.StringGene
@@ -57,6 +59,7 @@ import org.evomaster.core.search.service.time.TimeBoxedPhase
 import org.evomaster.core.utils.StackTraceUtils
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import org.testcontainers.shaded.org.bouncycastle.jcajce.provider.asymmetric.ec.SignatureSpi
 
 
 /**
@@ -82,6 +85,29 @@ class RestSecurityBuilder : TimeBoxedPhase {
         private const val MAX_FIELDS = 80
 
         private const val MAX_ENUM_VALUES = 12
+
+        private fun loadModel1(): Map<String, Map<String, Double>> {
+            val stream = RestSecurityBuilder::class.java.getResourceAsStream(MODEL_RESOURCE)
+            if (stream == null) {
+                return emptyMap()
+            }
+
+            val model = mutableMapOf<String, MutableMap<String, Double>>()
+
+            for (line in stream.bufferedReader().readLines()) {
+                val rows = line.trim().split(",")
+                if  (rows.size != 3) {
+                    continue
+                }
+
+                val weight = rows[2].toDoubleOrNull() ?: continue
+                val current = model.getOrPut(rows[0]) {mutableMapOf()}
+                current[rows[1]] =  weight
+
+            }
+
+            return model
+        }
 
         private fun loadModel(): Map<String, Map<String, Double>> {
             val stream = RestSecurityBuilder::class.java.getResourceAsStream(MODEL_RESOURCE)
@@ -119,6 +145,9 @@ class RestSecurityBuilder : TimeBoxedPhase {
         }
 
         private val MODEL = loadModel()
+
+        private fun table1(name: String) : Map<String, Double> = MODEL[name] ?: emptyMap()
+
 
         private fun table(name: String): Map<String, Double> = MODEL[name] ?: emptyMap()
 
@@ -166,6 +195,68 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 }
             }
             return true
+        }
+
+        class SchemaField1(val loc:String, val name:String, val gene:Gene, val value:Gene) {
+            val leaf: String = name.split(".").last().replace("[]", "")
+            val parents: List<String> = name.split(".").dropLast(1).map { it.replace("[]", "") }
+            val enumValues: List<String>
+            val kind: String
+
+
+            init {
+                var enum: EnumGene<*>? = null
+                if (value is EnumGene<*>) {
+                    enum = value
+                } else if (value is ArrayGene<*>) {
+                    val inner = valueGene(value.template)
+                    if (inner is EnumGene<*>) {
+                        enum = inner
+                    }
+                }
+
+                val names = mutableListOf<String>()
+
+                if (enum != null) {
+                    for (ev in enum.values) {
+                        names.add(ev.toString())
+                    }
+                }
+                enumValues = names
+                kind = when {
+                    value is BooleanGene -> "bool"
+                    enumValues.isNotEmpty() -> "enum"
+                    value is NumberGene<*> -> "num"
+                    value is ArrayGene<*> || value is TaintedArrayGene -> "array"
+                    value is ObjectGene || value is MapGene<*, *> || value is CycleObjectGene || value is LimitObjectGene -> "object"
+                    else -> "str"
+                }
+            }
+
+            val key: String = "$loc:$name"
+
+            fun features(): Set<String> {
+                val fs = mutableSetOf<String>("k:$kind", "l:$loc", "w:${leaf.lowercase()}")
+
+                for (t in tokens(leaf)) {
+                    fs.add("n:$t")
+                }
+
+                for (p in parents) {
+                    for (t in tokens(p)) {
+                        fs.add("a:$t")
+                    }
+                }
+
+                for (ev in enumValues.take(MAX_ENUM_VALUES)) {
+                    for (t in tokens(ev)) {
+                        fs.add("e:$t")
+                    }
+                }
+
+                return fs
+            }
+
         }
 
         class SchemaField(val loc: String, val name: String, val gene: Gene, val value: Gene) {
@@ -222,6 +313,17 @@ class RestSecurityBuilder : TimeBoxedPhase {
             }
         }
 
+        private fun valueGene1(g: Gene): Gene {
+            var cur = g
+
+            if (cur is WrapperGene) {
+                val next = if (cur is ChoiceGene<*>) cur.getViewOfChildren().lastOrNull() else cur.getViewOfChildren().firstOrNull()
+                cur = next ?: return cur
+            }
+
+            return cur
+        }
+
         private fun valueGene(g: Gene): Gene {
             var cur = g
             while (cur is WrapperGene) {
@@ -229,6 +331,21 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 cur = next ?: return cur
             }
             return cur
+        }
+
+        private fun alternatives1(g: Gene): List<Gene> {
+            if (g is ChoiceGene<*>) {
+                val out = mutableListOf<Gene>()
+                for (child in g.getViewOfChildren()) {
+                    out.addAll(alternatives(child))
+                }
+            }
+
+            if (g is WrapperGene) {
+                return alternatives(g.getViewOfChildren().first())
+            }
+
+            return listOf(g)
         }
 
         private fun alternatives(g: Gene): List<Gene> {
@@ -243,6 +360,28 @@ class RestSecurityBuilder : TimeBoxedPhase {
                 return alternatives(g.getViewOfChildren().first())
             }
             return listOf(g)
+        }
+
+
+        private fun objectFields1(g: Gene) : List<Gene> {
+            val fields = mutableListOf<Gene>()
+            val seenNames = mutableSetOf<String>()
+
+            for (alt in alternatives(g)) {
+                if (alt !is ObjectGene) {
+                  continue
+                }
+
+                for (field in alt.fields) {
+                    if (field.name in seenNames) {
+                        continue
+                    }
+                    fields.add(field)
+                    seenNames.add(field.name)
+                }
+            }
+
+            return fields
         }
 
         private fun objectFields(g: Gene): List<Gene> {
@@ -263,6 +402,22 @@ class RestSecurityBuilder : TimeBoxedPhase {
             return out
         }
 
+        private fun walkBody1(name: String, g: Gene, depth: Int, fields: MutableList<SchemaField>) {
+            val v = valueGene(g)
+            fields.add(SchemaField("body", name, g, v))
+
+            val container = if (v is ArrayGene<*>) v.template else v
+            val prefix = if (v is ArrayGene<*>) "$name[]" else name
+
+            if (depth >= MAX_FIELD_DEPTH) {
+                return
+            }
+
+            for (child in objectFields(container)) {
+                walkBody1("$prefix.${child.name}", child, depth + 1, fields)
+            }
+        }
+
         private fun walkBody(name: String, g: Gene, depth: Int, out: MutableList<SchemaField>) {
             val v = valueGene(g)
             out.add(SchemaField("body", name, g, v))
@@ -274,6 +429,28 @@ class RestSecurityBuilder : TimeBoxedPhase {
             for (child in objectFields(container)) {
                 walkBody("$prefix.${child.name}", child, depth + 1, out)
             }
+        }
+
+        fun schemaFields1(a: RestCallAction): List<SchemaField> {
+            val out = mutableListOf<SchemaField>()
+            for (p in a.parameters) {
+                if (p is PathParam) {
+                    out.add(SchemaField("path", p.name, p.primaryGene(), valueGene(p.primaryGene())))
+                } else if (p is QueryParam) {
+                    out.add(SchemaField("query", p.name, p.primaryGene(), valueGene(p.primaryGene())))
+                } else if (p is BodyParam) {
+                    val root = valueGene(p.primaryGene())
+                    val top = if (root is ArrayGene<*>) objectFields(root.template) else objectFields(p.primaryGene())
+
+
+                    for (t in top) {
+                        walkBody1(t.name, t, 1, out)
+                    }
+
+                }
+            }
+
+            return out
         }
 
         fun schemaFields(a: RestCallAction): List<SchemaField> {
@@ -301,6 +478,24 @@ class RestSecurityBuilder : TimeBoxedPhase {
             return out.take(MAX_FIELDS)
         }
 
+        fun opFeatures1(a: RestCallAction): Set<String> {
+            val fs = mutableSetOf<String>("v:${a.verb.name}")
+            for (t in tokens(a.path.toString())) {
+                fs.add("p:$t")
+            }
+
+            for (f in schemaFields(a)) {
+                if (f.loc == "path") {
+                    continue
+                }
+
+                for (t in tokens(f.leaf)) {
+                    fs.add("f:$t")
+                }
+            }
+            return fs
+        }
+
         fun opFeatures(a: RestCallAction): Set<String> {
             val fs = mutableSetOf("v:${a.verb.name}")
             for (t in tokens(a.path.toString())) {
@@ -317,6 +512,17 @@ class RestSecurityBuilder : TimeBoxedPhase {
             return fs
         }
 
+        private fun evidence1(name: String, features: Set<String>): Double {
+            var sum = 0.0
+            val tb = table(name)
+
+            for (ev in features) {
+                sum += tb[ev] ?: 0.0
+            }
+
+            return sum
+        }
+
         private fun evidence(name: String, features: Set<String>): Double {
             val t = table(name)
             var sum = 0.0
@@ -326,7 +532,14 @@ class RestSecurityBuilder : TimeBoxedPhase {
             return sum
         }
 
+        private fun prior1(name: String): Double = table(name)[PRIOR] ?: Double.NEGATIVE_INFINITY
+
         private fun prior(name: String): Double = table(name)[PRIOR] ?: Double.NEGATIVE_INFINITY
+
+        fun fieldScore1(name: String, f: SchemaField): Double = prior(name) + evidence(name, f.features())
+
+        fun transitionScore1(a: RestCallAction): Double = prior("op") + evidence("op", opFeatures(a))
+
 
         fun fieldScore(name: String, f: SchemaField): Double = prior(name) + evidence(name, f.features())
 
@@ -355,7 +568,16 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         private const val MAX_PRIVILEGE_RESTORES = 3
 
-        fun looksLikePermissionReducingTransition(a: RestCallAction): Boolean {
+        fun looksLikePermissionReducingTransition1(a: RestCallAction): Boolean {
+            if (a.verb !in TRANSITION_VERBS) {
+                return false
+            }
+
+            return transitionScore(a) > 0.0
+        }
+
+
+            fun looksLikePermissionReducingTransition(a: RestCallAction): Boolean {
             if (a.verb !in TRANSITION_VERBS) {
                 return false
             }
@@ -1263,6 +1485,7 @@ class RestSecurityBuilder : TimeBoxedPhase {
             }
             "bool" -> "true"
             "num" -> "0"
+            "str" -> tableValues("highstr").firstOrNull()
             else -> null
         }
     }
