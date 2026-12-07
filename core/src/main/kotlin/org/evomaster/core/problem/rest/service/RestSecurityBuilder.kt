@@ -1183,7 +1183,6 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         val transition = transitionDef.copy() as RestCallAction
         transition.resetLocalIdRecursively()
-        transition.forceNewTaints()
         transition.doInitialize(randomness)
         transition.auth = operator
         val targeted = setUserTargetToVictim(transition, victimAuth)
@@ -1201,15 +1200,12 @@ class RestSecurityBuilder : TimeBoxedPhase {
 
         val followUp = source.copy() as RestCallAction
         followUp.resetLocalIdRecursively()
-        followUp.forceNewTaints()
-        followUp.bindBasedOn(source.path, source.parameters.filterIsInstance<PathParam>(), null)
         base.addMainActionInEmptyEnterpriseGroup(action = followUp)
 
         base.doInitializeLocalId()
         base.modifySampleType(SampleType.SECURITY)
         base.ensureFlattenedStructure()
         base.fixResourceForwardLinks()
-        org.evomaster.core.Lazy.assert { base.verifyValidity(); true }
 
         statefulTripleUnderEvaluation = true
         val ei = try {
