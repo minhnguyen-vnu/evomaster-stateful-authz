@@ -42,4 +42,6 @@
     -->
     <logger name="org.glassfish.jersey.client.JerseyInvocation" level="OFF"/>
 
+    <logger name="org.evomaster.core.problem.rest.service.RestSecurityBuilder" level="DEBUG"/>
+    <logger name="org.evomaster.core.problem.rest.service.RestSecurityOracle" level="DEBUG"/>
 </configuration>
